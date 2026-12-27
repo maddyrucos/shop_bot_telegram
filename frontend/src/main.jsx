@@ -1,9 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
+import {checkoutScope, readPending, pendingCart, prepareCheckout, clearPending} from './checkout.js';
 
 const telegram = window.Telegram?.WebApp;
 const initData = telegram?.initData || '';
+// Parsing the raw payload here selects only the local storage namespace.
+const scope = checkoutScope(initData);
+function restoredCheckout() {
+  try { return {pending: readPending(window.localStorage, scope), error: ''}; }
+  catch (error) { return {pending: null, error: initData ? 'Не удалось сохранить или прочитать локальный заказ. Оформление отключено; проверьте историю или откройте приложение заново.' : ''}; }
+}
 const statusLabels = {
   pending: 'Ожидает подтверждения', pending_payment: 'Ожидает подтверждения',
   awaiting_payment: 'Ожидает подтверждения', paid: 'Подтверждён', confirmed: 'Подтверждён',
@@ -39,15 +46,18 @@ function Order({ order }) {
   </article>;
 }
 function App() {
-  const [page, setPage] = useState('catalog');
+  const [initial] = useState(restoredCheckout);
+  const [pending, setPending] = useState(initial.pending);
+  const [storageError, setStorageError] = useState(initial.error);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [page, setPage] = useState(initial.pending ? 'cart' : 'catalog');
   const [products, setProducts] = useState([]);
   const [category, setCategory] = useState('Все');
-  const [cart, setCart] = useState({});
+  const [cart, setCart] = useState(() => initial.pending ? pendingCart(initial.pending) : {});
   const [orders, setOrders] = useState([]);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const attempt = useRef(null);
   const checkoutLock = useRef(false);
   const requestSequence = useRef(0);
   const summary = products.filter(product => cart[product.id]);
@@ -56,7 +66,20 @@ function App() {
   const total = summary.reduce((sum, product) => sum + product.price_minor * cart[product.id], 0);
   const categories = ['Все', ...new Set(products.map(product => product.category))];
   const visible = category === 'Все' ? products : products.filter(product => product.category === category);
+  const missingProducts = pending && pending.items.some(item => !products.some(p => p.id === item.product_id));
   useEffect(() => { telegram?.ready(); telegram?.expand(); }, []);
+  useEffect(() => {
+    function sync(event) {
+      if (event.key !== scope && event.key !== null) return;
+      if (checkoutLock.current) return;
+      const restored = restoredCheckout();
+      setStorageError(restored.error); setPending(restored.pending);
+      if (restored.pending) {setCart(pendingCart(restored.pending)); setPage('cart');}
+      else setCart({});
+    }
+    window.addEventListener('storage',sync);
+    return () => window.removeEventListener('storage',sync);
+  }, []);
   async function load(target) {
     const sequence = ++requestSequence.current;
     setBusy(true); setError('');
@@ -74,7 +97,7 @@ function App() {
   }
   useEffect(() => { if (initData) void load(page); else setBusy(false); }, [page]);
   function changeQuantity(id, amount) {
-    if (checkoutLock.current) return;
+    if (checkoutLock.current || pending || storageError) return;
     setCart(current => {
       const next = { ...current };
       const updated = Math.max(0, Math.min(99, (next[id] || 0) + amount));
@@ -83,17 +106,40 @@ function App() {
     });
   }
   async function checkout() {
-    if (checkoutLock.current || !summary.length) return;
-    checkoutLock.current = true; setSubmitting(true); setError('');
-    const items = summary.map(p => ({product_id: p.id, quantity: cart[p.id]})).sort((a,b) => a.product_id.localeCompare(b.product_id));
-    const fingerprint = JSON.stringify(items);
-    if (!attempt.current || attempt.current.fingerprint !== fingerprint) attempt.current = {fingerprint, key: crypto.randomUUID()};
+    if (checkoutLock.current || (!pending && !summary.length) || storageError) return;
+    checkoutLock.current = true; setSubmitting(true); setError(''); setConfirmDiscard(false);
+    async function send() {
+      let saved;
+      try {
+        saved = prepareCheckout(window.localStorage, scope, cart, pending?.key);
+        setPending(saved); setCart(pendingCart(saved));
+      } catch (problem) {
+        setStorageError('Не удалось надёжно сохранить ключ заказа. Запрос не отправлен. Проверьте историю заказов и откройте приложение заново.');
+        return;
+      }
+      try {
+        const result = await request('/orders', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({items:saved.items, idempotency_key:saved.key})});
+        const order = result.order || result;
+        if (!order || typeof order.id !== 'string' || !order.id) throw new Error('Не удалось подтвердить результат запроса.');
+        // Clear only once the server returned an order. If local cleanup fails,
+        // the saved key is retained and a retry is still the exact same request.
+        clearPending(window.localStorage, scope, saved.key);
+        setOrders(prev => [order, ...prev.filter(o => o.id !== order.id)]); setCart({}); setPending(null); setPage('orders');
+      } catch (problem) { setError(problem.message + ' Заказ мог быть создан. Ключ сохранён; повтор восстановит тот же заказ, не создавая новый.'); }
+    }
     try {
-      const result = await request('/orders', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({items, idempotency_key:attempt.current.key})});
-      const order = result.order || result;
-      setOrders(prev => [order, ...prev.filter(o => o.id !== order.id)]); setCart({}); attempt.current = null; setPage('orders');
-    } catch (problem) { setError(problem.message + ' Повторный запрос с той же корзиной не должен создать новый заказ.'); }
+      // Where supported, serialize storage/read/post across tabs of this origin.
+      if (navigator.locks?.request) await navigator.locks.request(scope, send);
+      else await send();
+    } catch { setError('Не удалось завершить запрос. Проверьте историю заказов и повторите сохранённый заказ.'); }
     finally { checkoutLock.current = false; setSubmitting(false); }
+  }
+  function discardCheckout() {
+    if (!pending || checkoutLock.current || !confirmDiscard) return;
+    try {
+      clearPending(window.localStorage, scope, pending.key);
+      setPending(null); setCart({}); setError(''); setConfirmDiscard(false); setPage('orders');
+    } catch { setStorageError('Не удалось очистить сохранённый заказ. Откройте приложение заново.'); }
   }
   if (!initData) return <main className="shell locked"><div className="hero"><span className="brand-mark"><Icon name="bag"/></span><div className="eyebrow">TELEGRAM SHOP</div><h1>Магазин<br/>в Telegram</h1><p>Откройте приложение кнопкой магазина в боте. Для каталога и заказов нужна проверенная Telegram-сессия.</p></div><div className="empty"><Icon name="bag"/><h2>Откройте через Telegram</h2><p>Приложение не принимает искусственные данные входа.</p></div></main>;
   return <main className="shell">
@@ -101,10 +147,12 @@ function App() {
     <div className="content">
       {page === 'catalog' && <><section className="hero"><div className="eyebrow">КАТАЛОГ</div><h1>Выберите<br/>что-нибудь<br/>особенное.</h1><p>Пробный каталог и тестовые заказы. Реальные списания отключены.</p></section><div className="section-heading"><h2>Товары</h2><span className="muted">{visible.length} поз.</span></div><div className="filters" aria-label="Категории">{categories.map(c => <button key={c} className={category===c?'active':''} onClick={() => setCategory(c)}>{c}</button>)}</div></>}
       {page !== 'catalog' && <div className="section-heading page-heading"><div><div className="eyebrow">МАГАЗИН</div><h1>{page==='cart'?'Корзина':'Мои заказы'}</h1></div><button className="icon-button" aria-label="Обновить" disabled={busy || submitting} onClick={() => load(page)}><Icon name="refresh"/></button></div>}
+      {storageError && <div role="alert" className="alert">{storageError}</div>}
+      {pending && page !== 'cart' && <div className="instructions"><strong>Есть неподтверждённый запрос заказа.</strong><p>Чтобы избежать повторного заказа, сначала восстановите его.</p><button className="primary" onClick={()=>setPage('cart')}>Восстановить заказ</button></div>}
       {error && <div role="alert" className="alert">{error}<button onClick={() => load(page)} disabled={busy || submitting}>Обновить</button></div>}
       {busy && <div className="loading" role="status">Загрузка…</div>}
-      {page === 'catalog' && !busy && <section className="grid">{visible.map((product, index) => <article className="card" key={product.id}><div className={`product-art art-${index%4}`}>{product.image ? <img src={product.image} alt="" loading="lazy"/> : <span aria-hidden="true">{['✳','◈','✦','●'][index%4]}</span>}<small>{product.category}</small></div><div className="card-body"><h3>{product.name}</h3><p>{product.description}</p><div className="card-footer"><strong>{money(product.price_minor, product.currency)}</strong><button className="add" aria-label={`Добавить ${product.name}`} onClick={() => changeQuantity(product.id,1)}>+{cart[product.id] ? ` ${cart[product.id]}` : ''}</button></div></div></article>)}</section>}
-      {page === 'cart' && !busy && <>{!summary.length ? <div className="empty"><Icon name="bag"/><h2>Корзина пуста</h2><p>Добавьте товары из каталога.</p><button className="primary" onClick={()=>setPage('catalog')}>К каталогу</button></div> : <><div className="cart-list">{summary.map(p => <article className="cart-item" key={p.id}><div><h3>{p.name}</h3><p>{money(p.price_minor,p.currency)}</p></div><div className="stepper"><button aria-label={`Убрать ${p.name}`} disabled={submitting} onClick={()=>changeQuantity(p.id,-1)}>−</button><span>{cart[p.id]}</span><button aria-label={`Добавить ${p.name}`} disabled={submitting || cart[p.id]>=99} onClick={()=>changeQuantity(p.id,1)}>+</button></div></article>)}</div><section className="checkout"><div><span>Итого</span><strong>{money(total,currency)}</strong></div><p>Цена рассчитывается сервером. Оплата тестовая: не переводите деньги и не вводите платёжные данные.</p><button className="primary" disabled={submitting || summary.some(p=>p.currency!==currency)} onClick={checkout}>{submitting?'Создаём заказ…':'Оформить заказ'}</button></section></>}</>}
+      {page === 'catalog' && !busy && <section className="grid">{visible.map((product, index) => <article className="card" key={product.id}><div className={`product-art art-${index%4}`}>{product.image ? <img src={product.image} alt="" loading="lazy"/> : <span aria-hidden="true">{['✳','◈','✦','●'][index%4]}</span>}<small>{product.category}</small></div><div className="card-body"><h3>{product.name}</h3><p>{product.description}</p><div className="card-footer"><strong>{money(product.price_minor, product.currency)}</strong><button className="add" disabled={!!pending || !!storageError || submitting} aria-label={`Добавить ${product.name}`} onClick={() => changeQuantity(product.id,1)}>+{cart[product.id] ? ` ${cart[product.id]}` : ''}</button></div></div></article>)}</section>}
+      {page === 'cart' && !busy && <>{!summary.length && !pending ? <div className="empty"><Icon name="bag"/><h2>Корзина пуста</h2><p>Добавьте товары из каталога.</p><button className="primary" onClick={()=>setPage('catalog')}>К каталогу</button></div> : <><div className="cart-list">{summary.map(p => <article className="cart-item" key={p.id}><div><h3>{p.name}</h3><p>{money(p.price_minor,p.currency)}</p></div><div className="stepper"><button aria-label={`Убрать ${p.name}`} disabled={submitting || !!pending || !!storageError} onClick={()=>changeQuantity(p.id,-1)}>−</button><span>{cart[p.id]}</span><button aria-label={`Добавить ${p.name}`} disabled={submitting || !!pending || !!storageError || cart[p.id]>=99} onClick={()=>changeQuantity(p.id,1)}>+</button></div></article>)}</div><section className="checkout"><div><span>Итого</span><strong>{missingProducts ? "—" : money(total,currency)}</strong></div>{missingProducts && <p>Некоторые товары отсутствуют в текущем каталоге. Повторный запрос использует точный сохранённый состав.</p>}<p>Цена рассчитывается сервером. Оплата тестовая: не переводите деньги и не вводите платёжные данные.</p><button className="primary" disabled={submitting || !!storageError || (!pending && summary.some(p=>p.currency!==currency))} onClick={checkout}>{submitting?'Проверяем заказ…':pending?'Восстановить заказ':'Оформить заказ'}</button>{pending && <div className="instructions pending-note"><strong>Заказ мог уже быть создан.</strong><p>Сначала повторите сохранённый запрос или проверьте историю заказов. Отказ от восстановления не отменяет созданный заказ.</p><button className="secondary" disabled={submitting} onClick={()=>setPage('orders')}>Проверить историю</button>{confirmDiscard ? <><p>Новый заказ может оказаться дублем. Продолжайте только после проверки истории.</p><button className="secondary" disabled={submitting} onClick={discardCheckout}>Понимаю риск, сбросить сохранённый запрос</button><button className="secondary" onClick={()=>setConfirmDiscard(false)}>Вернуться</button></> : <button className="secondary" disabled={submitting} onClick={()=>setConfirmDiscard(true)}>Отказаться от восстановления</button>}</div>}</section></>}</>}
       {page === 'orders' && !busy && <section className="order-list">{orders.length ? orders.map(order => <Order key={order.id} order={order}/>) : <div className="empty"><Icon name="orders"/><h2>Пока нет заказов</h2><p>Оформите заказ, чтобы проверить процесс.</p></div>}</section>}
     </div>
     <nav className="bottom" aria-label="Навигация">{[['catalog','Каталог'],['cart','Корзина'],['orders','Заказы']].map(([key,title])=><button key={key} className={page===key?'selected':''} aria-current={page===key?'page':undefined} disabled={submitting} onClick={()=>setPage(key)}><span className="nav-icon"><Icon name={key==='cart'?'bag':key}/>{key==='cart'&&quantity>0&&<b>{quantity}</b>}</span>{title}</button>)}</nav>

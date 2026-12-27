@@ -32,9 +32,33 @@ def build_router(settings: Settings, orders: OrderService) -> Router:
     async def admin(message: Message):
         if message.from_user and message.from_user.id in settings.admin_ids:
             await message.answer("Ручная проверка тестового заказа:\n"
+                                 "/pending — ожидающие заказы\n"
                                  "/confirm ID_заказа — подтвердить\n/reject ID_заказа — отклонить")
         else:
             await message.answer("Нет доступа.")
+
+    @router.message(Command("pending"))
+    async def pending(message: Message):
+        if not message.from_user or message.from_user.id not in settings.admin_ids:
+            await message.answer("Нет доступа.")
+            return
+        try:
+            rows = await orders.list_pending()
+        except (OrderError, RedisError):
+            await message.answer("Хранилище временно недоступно.")
+            return
+        if not rows:
+            await message.answer("Нет заказов, ожидающих подтверждения.")
+            return
+        # Keep each Telegram message well below the 4096-character limit.
+        # Full UUIDs are provided for copy/paste into the admin command.
+        for start in range(0, len(rows), 15):
+            lines = ["Тестовые заказы, ожидающие подтверждения:"]
+            for row in rows[start:start + 15]:
+                amount = f"{row.total_minor // 100}.{row.total_minor % 100:02d}"
+                lines.append(f"{row.id} — {amount} {row.currency}")
+            await message.answer("\n".join(lines))
+        await message.answer("Действия: /confirm ID_заказа или /reject ID_заказа.")
 
     @router.message(Command("confirm", "reject"))
     async def decide(message: Message, command: CommandObject):

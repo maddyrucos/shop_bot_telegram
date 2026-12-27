@@ -1,5 +1,7 @@
 """Redis-backed order service; price snapshots and transitions are atomic."""
 
+from __future__ import annotations
+
 import hashlib
 import json
 import re
@@ -100,6 +102,12 @@ class OrderService:
         return _PREFIX + f"user:{user_id}:orders"
 
     @staticmethod
+    def _pending_key() -> str:
+        # Only the trusted administrator entrypoint can query this global index.
+        # It is populated by the new schema's transactions, not a key-space scan.
+        return _PREFIX + "pending-orders"
+
+    @staticmethod
     def _idempotency_key(user_id: int, key: str) -> str:
         if not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", key):
             raise OrderValidationError("Invalid idempotency key")
@@ -187,7 +195,8 @@ class OrderService:
                         order = self._build(user_id, requested)
                         order_key = self._order_key(order.id)
                         index_key = self._index_key(user_id)
-                        await pipe.watch(order_key, index_key)
+                        pending_key = self._pending_key()
+                        await pipe.watch(order_key, index_key, pending_key)
                         # Avoid partial EXEC effects on unexpected data types. All
                         # watched keys are unchanged until the transaction commits.
                         if await pipe.exists(order_key):
@@ -195,10 +204,14 @@ class OrderService:
                         index_type = await pipe.type(index_key)
                         if index_type not in ("none", "list", b"none", b"list"):
                             raise OrderUnavailable("Order storage is inconsistent")
+                        pending_type = await pipe.type(pending_key)
+                        if pending_type not in ("none", "zset", b"none", b"zset"):
+                            raise OrderUnavailable("Pending order index is inconsistent")
                         pipe.multi()
                         pipe.set(order_key, order.model_dump_json())
                         pipe.set(key, json.dumps({"order_id": order.id, "fingerprint": fingerprint}))
                         pipe.lpush(index_key, order.id)
+                        pipe.zadd(pending_key, {order.id: order.created_at.timestamp()})
                         await pipe.execute()
                         return order
                 except WatchError:
@@ -226,6 +239,44 @@ class OrderService:
         except RedisError:
             raise OrderUnavailable("Order storage is unavailable") from None
 
+    async def list_pending(self) -> list[Order]:
+        """Administrator-only caller: return up to 100 oldest indexed pending orders.
+
+        Authorization belongs to the API/bot. Do not expose this service method to
+        customers. The index covers orders created under this schema; an existing
+        populated pre-index database would require an explicit migration. No
+        unbounded scan is performed.
+        """
+        key = self._pending_key()
+        try:
+            for _ in range(MAX_ATTEMPTS):
+                try:
+                    async with self.redis.pipeline(transaction=True) as pipe:
+                        await pipe.watch(key)
+                        raw_ids = await pipe.zrange(key, 0, MAX_LISTED_ORDERS - 1)
+                        if not raw_ids:
+                            return []
+                        ids = [item.decode() if isinstance(item, bytes) else item
+                               for item in raw_ids]
+                        keys = [self._order_key(item) for item in ids]
+                        # WATCH ensures the indexed IDs and records describe one
+                        # consistent snapshot, despite concurrent admin decisions.
+                        pipe.multi()
+                        pipe.mget(keys)
+                        rows, = await pipe.execute()
+                        result = [self._decode(row) for row in rows]
+                        if any(order.id != item or order.status != OrderStatus.PENDING
+                               for item, order in zip(ids, result, strict=True)):
+                            raise OrderUnavailable("Pending order index is inconsistent")
+                        return result
+                except WatchError:
+                    continue
+        except (OrderNotFound, UnicodeError):
+            raise OrderUnavailable("Pending order index is inconsistent") from None
+        except RedisError:
+            raise OrderUnavailable("Order storage is unavailable") from None
+        raise OrderUnavailable("Concurrent updates; retry pending order list")
+
     async def get(self, user_id: int, order_id: str) -> Order:
         self._identity(user_id)
         try:
@@ -247,6 +298,7 @@ class OrderService:
         """
         self._identity(admin_id)
         key = self._order_key(order_id)
+        pending_key = self._pending_key()
         try:
             target = OrderStatus(decision)
         except (ValueError, TypeError):
@@ -257,12 +309,15 @@ class OrderService:
             for _ in range(MAX_ATTEMPTS):
                 try:
                     async with self.redis.pipeline(transaction=True) as pipe:
-                        await pipe.watch(key)
+                        await pipe.watch(key, pending_key)
                         order = self._decode(await pipe.get(key))
                         if order.status == target:
                             return order
                         if order.status != OrderStatus.PENDING:
                             raise OrderConflict("Order already has a different terminal decision")
+                        pending_type = await pipe.type(pending_key)
+                        if pending_type not in ("none", "zset", b"none", b"zset"):
+                            raise OrderUnavailable("Pending order index is inconsistent")
                         now = datetime.now(UTC)
                         updated = order.model_copy(update={
                             "status": target, "updated_at": now,
@@ -270,6 +325,7 @@ class OrderService:
                         })
                         pipe.multi()
                         pipe.set(key, updated.model_dump_json())
+                        pipe.zrem(pending_key, order.id)
                         await pipe.execute()
                         return updated
                 except WatchError:

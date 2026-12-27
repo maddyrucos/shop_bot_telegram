@@ -66,10 +66,14 @@ async def test_api_checkout_isolation_admin_and_retry():
         assert (await client.get(path, headers=headers(8))).status_code == 404
         assert (await client.get("/api/orders", headers=headers(8))).json() == {"orders": []}
         admin = "/api/admin/orders/" + order["id"] + "/decision"
+        pending = "/api/admin/orders/pending"
+        assert (await client.get(pending, headers=headers(7))).status_code == 403
+        assert [o["id"] for o in (await client.get(pending, headers=headers(99))).json()["orders"]] == [order["id"]]
         assert (await client.post(admin, json={"decision":"confirmed"},
                                   headers=headers(7))).status_code == 403
         approved = await client.post(admin, json={"decision":"confirmed"}, headers=headers(99))
         assert approved.status_code == 200
+        assert (await client.get(pending, headers=headers(99))).json() == {"orders": []}
         assert (await client.get(path, headers=headers(7))).json()["status"] == "confirmed"
         assert (await client.post(admin, json={"decision":"rejected"},
                                   headers=headers(99))).status_code == 409
@@ -97,8 +101,9 @@ async def test_bot_start_and_admin_commands_through_dispatcher():
     bot = Bot(TOKEN, session=session)
     cfg = Settings(TOKEN, admin_ids=frozenset({99}))
     dispatcher = Dispatcher()
-    dispatcher.include_router(build_router(cfg, OrderService(
-        redis, MockProductRepository(), ManualPaymentProvider())))
+    products = MockProductRepository()
+    service = OrderService(redis, products, ManualPaymentProvider())
+    dispatcher.include_router(build_router(cfg, service))
     async def send(text, uid, seq):
         update = Update(update_id=seq, message=Message(
             message_id=seq, date=int(time.time()), chat=Chat(id=uid, type="private"),
@@ -110,4 +115,16 @@ async def test_bot_start_and_admin_commands_through_dispatcher():
     assert session.calls[-1].text == "Нет доступа."
     await send("/admin", 99, 3)
     assert "/confirm" in session.calls[-1].text
+    await send("/pending", 7, 4)
+    assert session.calls[-1].text == "Нет доступа."
+    await send("/pending", 99, 5)
+    assert "Нет заказов" in session.calls[-1].text
+    product = products.list()[0]
+    order = await service.create(7, [{"product_id": product.id, "quantity": 1}], "bot-test-1")
+    await send("/pending", 99, 6)
+    assert order.id in session.calls[-2].text
+    await send(f"/confirm {order.id}", 99, 7)
+    assert (await service.get(7, order.id)).status.value == "confirmed"
+    await send("/pending", 99, 8)
+    assert "Нет заказов" in session.calls[-1].text
     await redis.aclose()

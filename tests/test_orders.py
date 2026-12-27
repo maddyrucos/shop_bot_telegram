@@ -147,3 +147,39 @@ async def test_invalid_decision_and_unknown_order(service):
     with pytest.raises(OrderNotFound):
         await service.transition(123, str(uuid4()), "confirmed")
     assert (await service.get(2, pending.id)).status == OrderStatus.PENDING
+
+
+async def test_admin_pending_discovery_lists_all_users_but_only_pending(service):
+    assert await service.list_pending() == []
+    first = await service.create(1, [item()], "first")
+    second = await service.create(2, [item()], "second")
+    third = await service.create(3, [item()], "third")
+    assert await service.list_pending() == [first, second, third]
+    await service.transition(123, first.id, "confirmed")
+    await service.transition(123, third.id, "rejected")
+    assert await service.list_pending() == [second]
+    # Idempotent replay/terminal retries must never recreate pending entries.
+    await service.create(1, [item()], "first")
+    await service.transition(123, first.id, "confirmed")
+    assert await service.list_pending() == [second]
+
+
+async def test_pending_discovery_remains_correct_under_concurrency(service):
+    orders = await asyncio.gather(
+        *(service.create(i + 1, [item()], "new") for i in range(10))
+    )
+    assert {order.id for order in await service.list_pending()} == {o.id for o in orders}
+    await asyncio.gather(
+        *(service.transition(123, order.id, "confirmed") for order in orders[:5])
+    )
+    assert {order.id for order in await service.list_pending()} == {o.id for o in orders[5:]}
+
+
+async def test_pending_discovery_is_bounded(service):
+    for i in range(102):
+        await service.create(1, [item()], f"pending-{i}")
+    first_page = await service.list_pending()
+    assert len(first_page) == 100
+    await service.transition(123, first_page[0].id, "rejected")
+    second_page = await service.list_pending()
+    assert len(second_page) == 100

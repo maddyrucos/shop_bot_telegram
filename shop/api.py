@@ -127,6 +127,10 @@ def create_app(settings: Settings | None = None, *, redis: Redis | None = None) 
     async def order_detail(order_id: str, uid: Annotated[int, Depends(user_id)]):
         return await orders.get(uid, order_id)
 
+    @app.get("/api/admin/orders/pending", response_model=OrdersResponse)
+    async def pending_orders(_: Annotated[int, Depends(admin_id)]):
+        return {"orders": await orders.list_pending()}
+
     @app.post("/api/admin/orders/{order_id}/decision", response_model=OrderResponse)
     async def decision(order_id: str, payload: AdminDecision, uid: Annotated[int, Depends(admin_id)]):
         return await orders.transition(uid, order_id, payload.decision)
