@@ -127,6 +127,21 @@ async def test_real_acl_uses_only_app_permissions_and_persisted_backup(tmp_path)
             await operator.config_set("maxmemory", "1")
             assert (await client.get("/healthz")).status_code == 503
             assert (await client.get("/api/orders", headers=h)).status_code == 200
+
+        # Restart the ASGI application while Redis remains full. History
+        # should stay available even when a write probe cannot succeed.
+        restarted = create_app(cfg, redis=shop)
+        async with (restarted.router.lifespan_context(restarted),
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app=restarted),
+                                      base_url="http://test") as client):
+            assert (await client.get("/healthz")).status_code == 503
+            history = (await client.get("/api/orders", headers=h)).json()["orders"]
+            assert len(history) == 1 and history[0]["id"] == order["id"]
+            assert (await client.post("/api/orders", headers=h, json={
+                **payload, "idempotency_key": "not-created-when-full"
+            })).status_code == 503
+            assert (await client.get("/api/orders", headers=h)).json()["orders"] == history
+            assert (await client.post("/api/orders", headers=h, json=payload)).json()["id"] == order["id"]
             await operator.config_set("maxmemory", "128mb")
             assert (await client.get("/healthz")).status_code == 200
     finally:

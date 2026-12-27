@@ -10,7 +10,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from redis.asyncio import Redis
-from redis.exceptions import RedisError
+from redis.exceptions import OutOfMemoryError, RedisError
 
 from .admission import APIAdmission
 from .catalog import MockProductRepository, Product
@@ -71,10 +71,17 @@ def create_app(settings: Settings | None = None, *, redis: Redis | None = None) 
                           max_orders_per_user=config.max_orders_per_user,
                           max_pending_orders=config.max_pending_orders)
 
+    async def storage_readable():
+        if not await client.ping():
+            raise OrderUnavailable("Order storage is not readable")
+        # GET checks the read ACL as well as credentials/connectivity.
+        await client.get("telegram-shop:v1:health")
+
     async def storage_ready():
         # A PING-only health check cannot detect maxmemory/noeviction or denied
         # writes. A fixed ephemeral key does not grow the order keyspace.
-        if not await client.ping() or not await client.set(
+        await storage_readable()
+        if not await client.set(
             "telegram-shop:v1:health", "ok", ex=30
         ):
             raise OrderUnavailable("Order storage is not writable")
@@ -82,7 +89,12 @@ def create_app(settings: Settings | None = None, *, redis: Redis | None = None) 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         try:
-            await storage_ready()
+            try:
+                await storage_ready()
+            except OutOfMemoryError:
+                # A full noeviction instance still serves existing orders.
+                # Do not suppress auth/ACL, connection, or other startup failures.
+                await storage_readable()
             yield
         finally:
             if redis is None:

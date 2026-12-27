@@ -1,15 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
-import {checkoutScope, readPending, pendingCart, prepareCheckout, clearPending, withCheckoutLock} from './checkout.js';
+import {checkoutScope, readCheckout, pendingCart, prepareCheckout, clearPending, withCheckoutLock} from './checkout.js';
 
 const telegram = window.Telegram?.WebApp;
 const initData = telegram?.initData || '';
 // Parsing the raw payload here selects only the local storage namespace.
 const scope = checkoutScope(initData);
 function restoredCheckout() {
-  try { return {pending: readPending(window.localStorage, scope), error: ''}; }
-  catch (error) { return {pending: null, error: initData ? 'Не удалось сохранить или прочитать локальный заказ. Оформление отключено; проверьте историю или откройте приложение заново.' : ''}; }
+  try { return {...readCheckout(window.localStorage, scope), error: ''}; }
+  catch (error) { return {pending: null, generation: null, error: initData ? 'Не удалось сохранить или прочитать локальный заказ. Оформление отключено; проверьте историю или откройте приложение заново.' : ''}; }
 }
 const statusLabels = {
   pending: 'Ожидает подтверждения', pending_payment: 'Ожидает подтверждения',
@@ -54,6 +54,7 @@ function Order({ order }) {
 function App() {
   const [initial] = useState(restoredCheckout);
   const [pending, setPending] = useState(initial.pending);
+  const [generation, setGeneration] = useState(initial.generation);
   const [storageError, setStorageError] = useState(initial.error);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [page, setPage] = useState(initial.pending ? 'cart' : 'catalog');
@@ -79,7 +80,7 @@ function App() {
       if (event.key !== scope && event.key !== null) return;
       if (checkoutLock.current) return;
       const restored = restoredCheckout();
-      setStorageError(restored.error); setPending(restored.pending);
+      setStorageError(restored.error); setPending(restored.pending); setGeneration(restored.generation);
       if (restored.pending) {setCart(pendingCart(restored.pending)); setPage('cart');}
       else setCart({});
     }
@@ -117,7 +118,7 @@ function App() {
     async function send() {
       let saved;
       try {
-        saved = prepareCheckout(window.localStorage, scope, cart, pending?.key);
+        saved = prepareCheckout(window.localStorage, scope, cart, pending?.key, generation);
         setPending(saved); setCart(pendingCart(saved));
       } catch (problem) {
         setStorageError('Не удалось надёжно сохранить ключ заказа. Запрос не отправлен. Проверьте историю заказов и откройте приложение заново.');
@@ -129,7 +130,7 @@ function App() {
         if (!order || typeof order.id !== 'string' || !order.id) throw new Error('Не удалось подтвердить результат запроса.');
         // Clear only once the server returned an order. If local cleanup fails,
         // the saved key is retained and a retry is still the exact same request.
-        clearPending(window.localStorage, scope, saved.key);
+        setGeneration(clearPending(window.localStorage, scope, saved.key));
         setOrders(prev => [order, ...prev.filter(o => o.id !== order.id)]); setCart({}); setPending(null); setPage('orders');
       } catch (problem) { setError(problem.message + ' Заказ мог быть создан. Ключ сохранён; повтор восстановит тот же заказ, не создавая новый.'); }
     }
@@ -143,7 +144,7 @@ function App() {
     checkoutLock.current = true; setSubmitting(true);
     try {
       await withCheckoutLock(navigator.locks, scope, () => {
-        clearPending(window.localStorage, scope, pending.key);
+        setGeneration(clearPending(window.localStorage, scope, pending.key));
         setPending(null); setCart({}); setError(''); setConfirmDiscard(false); setPage('orders');
       });
     } catch (problem) {

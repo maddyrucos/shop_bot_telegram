@@ -18,11 +18,13 @@ from .payments import ManualPaymentProvider
 def build_router(settings: Settings, orders: OrderService) -> Router:
     router = Router()
     router.message.filter(F.chat.type == ChatType.PRIVATE)
+    # Closed pilot: unknown accounts cannot trigger outgoing Telegram replies.
+    router.message.filter(lambda message: message.from_user is not None
+                          and settings.allows(message.from_user.id))
 
     @router.message(CommandStart())
     async def start(message: Message):
         if not message.from_user or not settings.allows(message.from_user.id):
-            await message.answer("Тестовый магазин доступен только участникам пилота.")
             return
         keyboard = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Открыть магазин", web_app=WebAppInfo(url=settings.webapp_url))

@@ -52,7 +52,7 @@ integration, verified callbacks, reconciliation, refunds and compliance.
 ## Limits and failure model
 
 - Compose enforces a closed pilot (`PILOT_USER_IDS`, plus `ADMIN_IDS`).
-  Up to 200 IDs in each list. Local development may leave the pilot list empty.
+  Up to 200 IDs in each list. Unknown accounts in a closed pilot are ignored by the bot rather than generating Telegram responses. Local development may leave the pilot list empty.
   initData is checked **before** body parsing; 16 KiB raw body cap, ten-second
   receive deadline, strict JSON, duplicate credentials rejected; signed
   initData is a bearer credential until expiry. Do not log or forward it.
@@ -66,7 +66,7 @@ integration, verified callbacks, reconciliation, refunds and compliance.
   capacity; a privacy-aware archive/retention lifecycle is a future task.
 - Redis has a 128 MiB maxmemory, noeviction, persistent named volume, AOF
   everysec and a 512 MiB container limit for rewrite/fork headroom. It may
-  reject writes when full; do not switch to eviction or routinely flush data.
+  reject writes when full; do not switch to eviction or routinely flush data. The API can start when only the write probe fails with OOM, keeping order history and exact idempotent retries readable. Readiness remains 503 until the storage can write; auth/ACL/startup connection errors still fail closed.
   Filesystem/storage overhead is outside Redis maxmemory; monitor the volume.
   Configure Redis/Linux memory-overcommit and host capacity as appropriate.
 - The restricted ACL role can operate only the app key namespace and commands;
@@ -87,7 +87,7 @@ integration, verified callbacks, reconciliation, refunds and compliance.
 - Docker health checks mark unhealthy; `restart: unless-stopped` restarts
   exited processes, not merely unhealthy ones. Alert externally and investigate
   rather than blindly restarting or rebuilding. Failures after an uncertain
-  network response are re-tried with the identical saved request/key.
+  network response are re-tried with the identical saved request/key. Completion or explicit discard atomically records a monotonically increasing checkout generation, so even a tab that has not received a storage event cannot mint a new key from a stale cart. Reopen the app and check history before starting a fresh cart if the generation changed. Keep old Mini App tabs closed during upgrade; clearing browser storage or running old JavaScript invalidates the local coordination guarantee.
 - AOF everysec can lose recent acknowledged transactions after OS/power loss.
   This demo is not a zero-loss financial ledger. A restored older snapshot can
   roll back idempotency, so reconcile activity after its timestamp before

@@ -99,7 +99,7 @@ async def test_bot_start_and_admin_commands_through_dispatcher():
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     session = Recorder()
     bot = Bot(TOKEN, session=session)
-    cfg = Settings(TOKEN, admin_ids=frozenset({99}))
+    cfg = Settings(TOKEN, admin_ids=frozenset({99}), pilot_user_ids=frozenset({7}))
     dispatcher = Dispatcher()
     products = MockProductRepository()
     service = OrderService(redis, products, ManualPaymentProvider())
@@ -109,6 +109,9 @@ async def test_bot_start_and_admin_commands_through_dispatcher():
             message_id=seq, date=int(time.time()), chat=Chat(id=uid, type="private"),
             from_user=User(id=uid, is_bot=False, first_name="Demo"), text=text))
         await dispatcher.feed_update(bot, update)
+    for command in ("/start", "/admin", "/pending", "/confirm no-order", "/reject no-order"):
+        await send(command, 8, 100 + len(command))
+    assert session.calls == []
     await send("/start", 7, 1)
     assert session.calls[-1].reply_markup.inline_keyboard[0][0].web_app.url == cfg.webapp_url
     await send("/confirm no-order", 7, 2)
@@ -236,3 +239,19 @@ def test_vps_settings_fail_closed():
     assert cfg.allows(7) and not cfg.allows(8)
     with pytest.raises(ValueError):
         Settings("placeholder")
+
+
+async def test_storage_startup_does_not_swallow_acl_errors(monkeypatch):
+    from redis.exceptions import NoPermissionError
+
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    app = create_app(Settings(TOKEN), redis=redis)
+
+    async def denied(*args, **kwargs):
+        raise NoPermissionError("write denied")
+
+    monkeypatch.setattr(redis, "set", denied)
+    with pytest.raises(NoPermissionError):
+        async with app.router.lifespan_context(app):
+            pytest.fail("startup with denied ACL")
+    await redis.aclose()
