@@ -128,3 +128,111 @@ async def test_bot_start_and_admin_commands_through_dispatcher():
     await send("/pending", 99, 8)
     assert "Нет заказов" in session.calls[-1].text
     await redis.aclose()
+
+
+def test_reject_ambiguous_signed_fields_and_invalid_unicode():
+    # A legitimate HMAC must not authorize ambiguous LF-separated fields,
+    # including malformed field names; encoding errors are authentication failures.
+    for raw in [signed(7, weird="x\nuser={}"), signed(7, **{"weird=x": "y"}),
+                "\ud800", signed(7, stamp="+123")]:
+        with pytest.raises(InitDataError):
+            verify_init_data(raw, TOKEN, 3600)
+
+
+async def test_authentication_precedes_body_read_and_rejects_duplicate_headers():
+    from shop.admission import APIAdmission
+
+    calls = []
+
+    async def unreachable_app(scope, receive, send):
+        pytest.fail("Unauthenticated body reached app")
+
+    async def receive():
+        pytest.fail("Unauthenticated body was read")
+
+    async def send(message):
+        calls.append(message)
+
+    middleware = APIAdmission(unreachable_app, config=Settings(TOKEN))
+    for headers in [[], [(b"x-telegram-init-data", signed(7).encode())] * 2]:
+        calls.clear()
+        await middleware({"type": "http", "path": "/api/orders", "method":"POST",
+                          "headers": headers}, receive, send)
+        assert calls[0]["status"] == 401
+        assert (b"cache-control", b"no-store") in calls[0]["headers"]
+
+
+async def test_body_bound_for_length_and_streaming_and_clean_validation():
+    from shop.admission import MAX_BODY_BYTES
+
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    app = create_app(Settings(TOKEN), redis=redis)
+    async with (app.router.lifespan_context(app),
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                  base_url="http://test") as client):
+        h = {"X-Telegram-Init-Data": signed(7), "Content-Type": "application/json"}
+        data = b"x" * (MAX_BODY_BYTES + 1)
+        assert (await client.post("/api/orders", headers=h, content=data)).status_code == 413
+
+        async def chunks():
+            yield b"x" * MAX_BODY_BYTES
+            yield b"y"
+
+        streamed = await client.post("/api/orders", headers=h, content=chunks())
+        assert streamed.status_code == 413
+        assert streamed.headers["cache-control"] == "no-store"
+        assert (await client.post("/api/orders", headers={**h, "Content-Encoding":"gzip"},
+                                  content=b"bad")).status_code == 415
+        assert (await client.post("/api/orders", headers={**h, "Content-Type":"text/plain"},
+                                  content=b"{}")).status_code == 415
+        invalid = await client.post("/api/orders", headers=h,
+                                    content=b'{"sensitive":"secret-canary"}')
+        assert invalid.status_code == 422 and "secret-canary" not in invalid.text
+        assert "https://telegram.org" in invalid.headers["content-security-policy"]
+        assert (await client.get("/api/orders", headers=h)).json() == {"orders": []}
+    await redis.aclose()
+
+
+async def test_pilot_allowlist_and_order_quota_and_readiness(monkeypatch):
+    cfg = Settings(TOKEN, pilot_user_ids=frozenset({7}), admin_ids=frozenset({99}),
+                   max_orders_per_user=1, max_pending_orders=1)
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    app = create_app(cfg, redis=redis)
+    async with (app.router.lifespan_context(app),
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                  base_url="http://test") as client):
+        def headers(uid):
+            return {"X-Telegram-Init-Data": signed(uid)}
+        assert (await client.get("/api/products", headers=headers(8))).status_code == 403
+        assert (await client.get("/api/products", headers=headers(99))).status_code == 200
+        payload = {"items": [{"product_id": "starter-pack", "quantity": 1}],
+                   "idempotency_key": "test-key"}
+        first = await client.post("/api/orders", json=payload, headers=headers(7))
+        assert first.status_code == 201
+        assert (await client.post("/api/orders", json=payload, headers=headers(7))).json() == first.json()
+        payload["idempotency_key"] = "new-key"
+        assert (await client.post("/api/orders", json=payload, headers=headers(7))).status_code == 429
+        assert (await client.get("/healthz")).status_code == 200
+
+        async def refused(*args, **kwargs):
+            from redis.exceptions import ResponseError
+            raise ResponseError("DO NOT EXPOSE")
+
+        monkeypatch.setattr(redis, "set", refused)
+        health = await client.get("/healthz")
+        assert health.status_code == 503 and "DO NOT EXPOSE" not in health.text
+        assert health.headers["cache-control"] == "no-store"
+        assert (await client.get("/dev-preview")).status_code == 404
+    await redis.aclose()
+
+
+def test_vps_settings_fail_closed():
+    with pytest.raises(ValueError, match="PILOT_USER_IDS"):
+        Settings(TOKEN, require_pilot=True)
+    with pytest.raises(ValueError, match="named Redis user"):
+        Settings(TOKEN, require_pilot=True, pilot_user_ids=frozenset({7}))
+    cfg = Settings(TOKEN, require_pilot=True, pilot_user_ids=frozenset({7}),
+                   redis_url="redis://shop:synthetic@redis:6379/0")
+    assert cfg.allows(7) and not cfg.allows(8)
+    with pytest.raises(ValueError):
+        Settings("placeholder")

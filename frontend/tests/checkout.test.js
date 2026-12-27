@@ -45,3 +45,22 @@ test('storage errors, invalid records, and stale tabs never mint another key whi
  clearPending(storage,scope,A);
  assert.throws(()=>prepareCheckout(storage,scope,{foo:1},A,()=>B));
 });
+
+test('checkout/discard require a cross-tab lock and do not queue behind another checkout', async()=>{
+ const {withCheckoutLock}=await import('../src/checkout.js');
+ let held=false;
+ const locks={async request(scope,opts,fn){
+   assert.equal(opts.ifAvailable,true);
+   if(held) return await fn(null);
+   held=true;
+   try{return await fn({name:scope});}finally{held=false;}
+ }};
+ let finish;
+ const blocked=new Promise(resolve=>{finish=resolve;});
+ const primary=withCheckoutLock(locks,'user-scope',()=>blocked);
+ await assert.rejects(withCheckoutLock(locks,'user-scope',()=>assert.fail('stale tab submitted')),/другом окне/);
+ finish('order');
+ assert.equal(await primary,'order');
+ await assert.rejects(withCheckoutLock(undefined,'user-scope',()=>assert.fail('unsafe request')),/блокировка/);
+ assert.equal(await withCheckoutLock(locks,'user-scope',()=>42),42);
+});

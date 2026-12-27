@@ -39,6 +39,10 @@ class OrderValidationError(OrderError):
     """Invalid order request or product selection."""
 
 
+class OrderCapacity(OrderError):
+    """Configured demo capacity is exhausted; existing orders remain readable."""
+
+
 class OrderUnavailable(OrderError):
     """Storage unavailable or inconsistent; fail closed."""
 
@@ -77,11 +81,16 @@ class Order(BaseModel):
 
 class OrderService:
     def __init__(
-        self, redis: Redis, products: ProductRepository, payment: PaymentProvider
+        self, redis: Redis, products: ProductRepository, payment: PaymentProvider,
+        *, max_orders_per_user: int = 100, max_pending_orders: int = 1000,
     ) -> None:
         self.redis = redis
         self.products = products
         self.payment = payment
+        if not 1 <= max_orders_per_user <= 100 or not 1 <= max_pending_orders <= 10000:
+            raise ValueError("Invalid order capacity")
+        self.max_orders_per_user = max_orders_per_user
+        self.max_pending_orders = max_pending_orders
 
     @staticmethod
     def _identity(user_id: int) -> None:
@@ -189,7 +198,7 @@ class OrderService:
                                 order = self._decode(await pipe.get(order_key))
                             except (ValueError, TypeError, KeyError, OrderNotFound):
                                 raise OrderUnavailable("Order storage is inconsistent") from None
-                            if order.user_id != user_id:
+                            if order.user_id != user_id or order.id != record["order_id"]:
                                 raise OrderUnavailable("Order storage is inconsistent")
                             return order
                         order = self._build(user_id, requested)
@@ -207,6 +216,11 @@ class OrderService:
                         pending_type = await pipe.type(pending_key)
                         if pending_type not in ("none", "zset", b"none", b"zset"):
                             raise OrderUnavailable("Pending order index is inconsistent")
+                        # Check both quotas inside the same watched transaction as
+                        # creation. An idempotent retry was handled above, even at capacity.
+                        if (await pipe.llen(index_key) >= self.max_orders_per_user
+                                or await pipe.zcard(pending_key) >= self.max_pending_orders):
+                            raise OrderCapacity("Достигнут лимит тестовых заказов")
                         pipe.multi()
                         pipe.set(order_key, order.model_dump_json())
                         pipe.set(key, json.dumps({"order_id": order.id, "fingerprint": fingerprint}))
@@ -231,7 +245,8 @@ class OrderService:
             keys = [self._order_key(item) for item in ids]
             rows = await self.redis.mget(keys)
             result = [self._decode(row) for row in rows]
-            if any(order.user_id != user_id for order in result):
+            if any(order.user_id != user_id or order.id != order_id
+                   for order_id, order in zip(ids, result, strict=True)):
                 raise OrderUnavailable("Order index is inconsistent")
             return result
         except (OrderNotFound, UnicodeError):
@@ -281,6 +296,8 @@ class OrderService:
         self._identity(user_id)
         try:
             order = self._decode(await self.redis.get(self._order_key(order_id)))
+            if order.id != order_id:
+                raise OrderUnavailable("Order storage is inconsistent")
             if order.user_id != user_id:
                 raise OrderNotFound("Order not found")
             return order
@@ -311,6 +328,8 @@ class OrderService:
                     async with self.redis.pipeline(transaction=True) as pipe:
                         await pipe.watch(key, pending_key)
                         order = self._decode(await pipe.get(key))
+                        if order.id != order_id:
+                            raise OrderUnavailable("Order storage is inconsistent")
                         if order.status == target:
                             return order
                         if order.status != OrderStatus.PENDING:

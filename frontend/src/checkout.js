@@ -63,3 +63,16 @@ export function clearPending(storage, scope, expectedKey) {
   storage.removeItem(scope);
   if (readPending(storage, scope)) throw new Error('Не удалось очистить сохранённый заказ.');
 }
+
+// Both checkout and deliberate recovery discard use this same cross-tab lock.
+// Do not queue a fresh cart behind another tab's completed order: the stale
+// click could otherwise create a different idempotency key after cleanup.
+export async function withCheckoutLock(locks, scope, task) {
+  if (!scope || typeof locks?.request !== 'function') {
+    throw new Error('В этом клиенте недоступна безопасная блокировка заказа.');
+  }
+  return locks.request(scope, {ifAvailable:true}, lock => {
+    if (!lock) throw new Error('Заказ уже обрабатывается в другом окне. Проверьте историю.');
+    return task();
+  });
+}
