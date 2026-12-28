@@ -16,4 +16,4 @@ COPY --from=web /app/frontend/dist ./frontend/dist
 RUN useradd --create-home appuser
 USER appuser
 EXPOSE 8000
-CMD ["/app/.venv/bin/uvicorn", "shop.api:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+CMD ["/app/.venv/bin/uvicorn", "shop.api:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-proxy-headers", "--limit-concurrency", "32", "--timeout-keep-alive", "5"]

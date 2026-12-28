@@ -1,33 +1,80 @@
+# Dedicated demo stack. Do not mount or point this at another project's Redis.
+x-shop-env: &shop-env
+  BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN in .env}
+  WEBAPP_URL: ${WEBAPP_URL:?Set WEBAPP_URL in .env}
+  ADMIN_IDS: ${ADMIN_IDS:-}
+  AUTH_TTL_SECONDS: ${AUTH_TTL_SECONDS:-3600}
+  SHOP_REQUIRE_PILOT: "true"
+  PILOT_USER_IDS: ${PILOT_USER_IDS:?Set PILOT_USER_IDS in .env}
+  MAX_ORDERS_PER_USER: ${MAX_ORDERS_PER_USER:-100}
+  MAX_PENDING_ORDERS: ${MAX_PENDING_ORDERS:-1000}
+  REDIS_URL: redis://shop:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/0
+
+x-app: &app
+  build: .
+  environment: *shop-env
+  depends_on:
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+  read_only: true
+  tmpfs: ["/tmp:size=32m"]
+  mem_limit: 384m
+  cpus: 1.0
+  pids_limit: 64
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+  logging:
+    driver: local
 services:
   redis:
     image: redis:7.4-alpine
-    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
-    volumes: [orders:/data]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+      REDIS_ADMIN_PASSWORD: ${REDIS_ADMIN_PASSWORD:?Set REDIS_ADMIN_PASSWORD in .env}
+    # The stock entrypoint changes Redis to its unprivileged user. ACL file
+    # contains hashes only; plaintext passwords stay out of server arguments.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        umask 022
+        sh /opt/shop/redis-users.sh > /tmp/shop-users.acl
+        chmod 644 /tmp/shop-users.acl
+        exec docker-entrypoint.sh redis-server --aclfile /tmp/shop-users.acl --appendonly yes --appendfsync everysec --maxmemory 128mb --maxmemory-policy noeviction
+    volumes:
+      - orders:/data
+      - ./deploy/redis-users.sh:/opt/shop/redis-users.sh:ro
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli --user shop --no-auth-warning ping | grep -qx PONG"]
       interval: 5s
       timeout: 3s
       retries: 5
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 64
+    security_opt: ["no-new-privileges:true"]
+    networks: [storage]
+    logging:
+      driver: local
   api:
-    build: .
-    env_file: .env
-    environment:
-      REDIS_URL: redis://redis:6379/0
-    depends_on:
-      redis:
-        condition: service_healthy
+    <<: *app
     ports: ["127.0.0.1:8000:8000"]
-    restart: unless-stopped
+    networks: [storage, frontend]
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).close()"]
+      interval: 15s
+      timeout: 4s
+      retries: 3
   bot:
-    build: .
+    <<: *app
     command: ["/app/.venv/bin/python", "main.py"]
-    env_file: .env
-    environment:
-      REDIS_URL: redis://redis:6379/0
-    depends_on:
-      redis:
-        condition: service_healthy
-    restart: unless-stopped
+    networks: [storage, outbound]
+networks:
+  storage:
+    internal: true
+  outbound: {}
+  frontend: {}
 volumes:
   orders:

@@ -1,15 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
-import {checkoutScope, readPending, pendingCart, prepareCheckout, clearPending} from './checkout.js';
+import {checkoutScope, readCheckout, pendingCart, prepareCheckout, clearPending, withCheckoutLock} from './checkout.js';
 
 const telegram = window.Telegram?.WebApp;
 const initData = telegram?.initData || '';
 // Parsing the raw payload here selects only the local storage namespace.
 const scope = checkoutScope(initData);
 function restoredCheckout() {
-  try { return {pending: readPending(window.localStorage, scope), error: ''}; }
-  catch (error) { return {pending: null, error: initData ? 'Не удалось сохранить или прочитать локальный заказ. Оформление отключено; проверьте историю или откройте приложение заново.' : ''}; }
+  try { return {...readCheckout(window.localStorage, scope), error: ''}; }
+  catch (error) { return {pending: null, generation: null, error: initData ? 'Не удалось сохранить или прочитать локальный заказ. Оформление отключено; проверьте историю или откройте приложение заново.' : ''}; }
 }
 const statusLabels = {
   pending: 'Ожидает подтверждения', pending_payment: 'Ожидает подтверждения',
@@ -20,17 +20,23 @@ function money(amount, currency) {
   return new Intl.NumberFormat('ru-RU', { style: 'currency', currency: currency || 'RUB' }).format(amount / 100);
 }
 async function request(path, options = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(()=>controller.abort(), 15000);
+  try {
   const response = await fetch(`/api${path}`, {
     ...options,
     headers: { 'X-Telegram-Init-Data': initData, ...options.headers },
     cache: 'no-store',
+    signal: controller.signal,
   });
   if (!response.ok) {
     if (response.status === 401 || response.status === 403) throw new Error('Сессия истекла. Закройте приложение и откройте его снова через Telegram.');
+    if (response.status === 429) throw new Error('Достигнут лимит тестовых заказов. Обратитесь к администратору.');
     if (response.status === 409) throw new Error('Заказ уже изменился. Обновите список заказов перед повторной попыткой.');
     throw new Error('Не удалось выполнить запрос. Попробуйте ещё раз.');
   }
-  return response.json();
+  return await response.json();
+  } finally { clearTimeout(timer); }
 }
 function Icon({ name }) {
   const paths = { bag: <><path d="M5 8h14l1 13H4L5 8Z"/><path d="M9 10V6a3 3 0 0 1 6 0v4"/></>, catalog: <><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></>, orders: <><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/></>, refresh: <><path d="M20 7v5h-5M4 17v-5h5"/><path d="M19 11a7 7 0 0 0-12-5M5 13a7 7 0 0 0 12 5"/></> };
@@ -48,6 +54,7 @@ function Order({ order }) {
 function App() {
   const [initial] = useState(restoredCheckout);
   const [pending, setPending] = useState(initial.pending);
+  const [generation, setGeneration] = useState(initial.generation);
   const [storageError, setStorageError] = useState(initial.error);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [page, setPage] = useState(initial.pending ? 'cart' : 'catalog');
@@ -73,7 +80,7 @@ function App() {
       if (event.key !== scope && event.key !== null) return;
       if (checkoutLock.current) return;
       const restored = restoredCheckout();
-      setStorageError(restored.error); setPending(restored.pending);
+      setStorageError(restored.error); setPending(restored.pending); setGeneration(restored.generation);
       if (restored.pending) {setCart(pendingCart(restored.pending)); setPage('cart');}
       else setCart({});
     }
@@ -111,7 +118,7 @@ function App() {
     async function send() {
       let saved;
       try {
-        saved = prepareCheckout(window.localStorage, scope, cart, pending?.key);
+        saved = prepareCheckout(window.localStorage, scope, cart, pending?.key, generation);
         setPending(saved); setCart(pendingCart(saved));
       } catch (problem) {
         setStorageError('Не удалось надёжно сохранить ключ заказа. Запрос не отправлен. Проверьте историю заказов и откройте приложение заново.');
@@ -123,23 +130,26 @@ function App() {
         if (!order || typeof order.id !== 'string' || !order.id) throw new Error('Не удалось подтвердить результат запроса.');
         // Clear only once the server returned an order. If local cleanup fails,
         // the saved key is retained and a retry is still the exact same request.
-        clearPending(window.localStorage, scope, saved.key);
+        setGeneration(clearPending(window.localStorage, scope, saved.key));
         setOrders(prev => [order, ...prev.filter(o => o.id !== order.id)]); setCart({}); setPending(null); setPage('orders');
       } catch (problem) { setError(problem.message + ' Заказ мог быть создан. Ключ сохранён; повтор восстановит тот же заказ, не создавая новый.'); }
     }
     try {
-      // Where supported, serialize storage/read/post across tabs of this origin.
-      if (navigator.locks?.request) await navigator.locks.request(scope, send);
-      else await send();
-    } catch { setError('Не удалось завершить запрос. Проверьте историю заказов и повторите сохранённый заказ.'); }
+      await withCheckoutLock(navigator.locks, scope, send);
+    } catch (problem) { setError(problem.message + ' Проверьте историю заказов и повторите сохранённый заказ.'); }
     finally { checkoutLock.current = false; setSubmitting(false); }
   }
-  function discardCheckout() {
+  async function discardCheckout() {
     if (!pending || checkoutLock.current || !confirmDiscard) return;
+    checkoutLock.current = true; setSubmitting(true);
     try {
-      clearPending(window.localStorage, scope, pending.key);
-      setPending(null); setCart({}); setError(''); setConfirmDiscard(false); setPage('orders');
-    } catch { setStorageError('Не удалось очистить сохранённый заказ. Откройте приложение заново.'); }
+      await withCheckoutLock(navigator.locks, scope, () => {
+        setGeneration(clearPending(window.localStorage, scope, pending.key));
+        setPending(null); setCart({}); setError(''); setConfirmDiscard(false); setPage('orders');
+      });
+    } catch (problem) {
+      setError(problem.message + ' Сохранённый заказ не очищен.');
+    } finally { checkoutLock.current = false; setSubmitting(false); }
   }
   if (!initData) return <main className="shell locked"><div className="hero"><span className="brand-mark"><Icon name="bag"/></span><div className="eyebrow">TELEGRAM SHOP</div><h1>Магазин<br/>в Telegram</h1><p>Откройте приложение кнопкой магазина в боте. Для каталога и заказов нужна проверенная Telegram-сессия.</p></div><div className="empty"><Icon name="bag"/><h2>Откройте через Telegram</h2><p>Приложение не принимает искусственные данные входа.</p></div></main>;
   return <main className="shell">

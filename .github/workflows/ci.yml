@@ -1,0 +1,100 @@
+name: Shop checks
+on:
+  pull_request:
+  push:
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.15"
+      - run: uv sync --locked --extra dev
+      - run: uv run --locked --extra dev ruff check shop tests main.py
+      - run: uv run --locked --extra dev pytest -q
+      - run: uv run --locked --extra dev pytest -q
+        env:
+          TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}/0
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+  redis-recovery:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.15"
+      - name: Build pinned Redis 7.4 test binary
+        run: |
+          git clone --quiet --depth 1 --branch 7.4.9 https://github.com/redis/redis.git "$RUNNER_TEMP/redis-7.4.9"
+          test "$(git -C "$RUNNER_TEMP/redis-7.4.9" rev-parse HEAD)" = 009837ec26475d53982241fe2c0ba3b8d68ee40d
+          make -C "$RUNNER_TEMP/redis-7.4.9" -j2 BUILD_TLS=no MALLOC=libc OPT=-O2 redis-server
+      - run: uv sync --locked --extra dev
+      - run: REDIS_TEST_SERVER="$RUNNER_TEMP/redis-7.4.9/src/redis-server" uv run --locked --extra dev pytest -q tests/test_redis_acl.py
+  compose-smoke:
+    runs-on: ubuntu-latest
+    env:
+      # Obviously synthetic test credentials; no Telegram polling or real sends.
+      BOT_TOKEN: "123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      WEBAPP_URL: https://example.test/
+      PILOT_USER_IDS: "7"
+      ADMIN_IDS: "99"
+      REDIS_PASSWORD: synthetic_compose_shop_test_only_1234567890
+      REDIS_ADMIN_PASSWORD: synthetic_compose_operator_test_only_1234567890
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker compose -p shop-ci config --quiet
+      - run: docker compose -p shop-ci up --build -d --wait redis api
+      - run: |
+          curl --fail --silent http://127.0.0.1:8000/healthz
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/products)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/dev-preview)" = 404
+          curl --fail --silent http://127.0.0.1:8000/ | grep -q '<title>'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Synthetic Telegram Mini App browser checkout
+        run: |
+          python -m pip install playwright==1.62.0
+          python -m playwright install --with-deps --only-shell chromium
+          python tests/browser_smoke.py
+      - if: always()
+        run: docker compose -p shop-ci down -v

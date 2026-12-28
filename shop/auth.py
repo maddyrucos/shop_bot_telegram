@@ -12,11 +12,17 @@ class InitDataError(ValueError):
 
 
 def verify_init_data(raw: str, token: str, ttl: int, *, now: int | None = None) -> int:
-    if not raw or len(raw.encode()) > 16384:
-        raise InitDataError("Missing or oversized initData")
     try:
+        if not raw or len(raw.encode()) > 16384:
+            raise ValueError("Missing or oversized initData")
         pairs = parse_qsl(raw, strict_parsing=True, keep_blank_values=True,
                           max_num_fields=40, encoding="utf-8", errors="strict")
+        # Telegram fields are scalar or JSON-serialized. Reject ambiguous field
+        # boundaries before building the newline-delimited signed representation.
+        if any(not re.fullmatch(r"[a-zA-Z0-9_]{1,64}", key)
+               or "\n" in value or "\r" in value or "\x00" in value
+               for key, value in pairs):
+            raise ValueError("Invalid initData field")
         data = dict(pairs)
         if len(pairs) != len(data):
             raise ValueError("Duplicate initData fields")
@@ -28,6 +34,8 @@ def verify_init_data(raw: str, token: str, ttl: int, *, now: int | None = None) 
         expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(given, expected):
             raise ValueError("Invalid signature")
+        if not re.fullmatch(r"[0-9]{1,12}", data["auth_date"]):
+            raise ValueError("Invalid auth_date")
         auth_date = int(data["auth_date"])
         current = int(time.time()) if now is None else now
         if auth_date > current + 30 or current - auth_date > ttl:

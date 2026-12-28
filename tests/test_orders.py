@@ -177,9 +177,44 @@ async def test_pending_discovery_remains_correct_under_concurrency(service):
 
 async def test_pending_discovery_is_bounded(service):
     for i in range(102):
-        await service.create(1, [item()], f"pending-{i}")
+        await service.create(i // 100 + 1, [item()], f"pending-{i}")
     first_page = await service.list_pending()
     assert len(first_page) == 100
     await service.transition(123, first_page[0].id, "rejected")
     second_page = await service.list_pending()
     assert len(second_page) == 100
+
+
+async def test_atomic_capacity_race_and_idempotent_retry(redis):
+    from shop.orders import OrderCapacity
+
+    limited = OrderService(redis, MockProductRepository(), ManualPaymentProvider(),
+                           max_orders_per_user=2, max_pending_orders=2)
+    results = await asyncio.gather(
+        *(limited.create(1, [item()], f"quota-{i}") for i in range(8)),
+        return_exceptions=True,
+    )
+    accepted = [(i, o) for i, o in enumerate(results) if not isinstance(o, Exception)]
+    assert len(accepted) == 2
+    assert all(isinstance(o, OrderCapacity) for o in results if isinstance(o, Exception))
+    i, first = accepted[0]
+    assert (await limited.create(1, [item()], f"quota-{i}")).id == first.id
+    with pytest.raises(OrderCapacity):
+        await limited.create(2, [item()], "new-user")
+    await limited.transition(99, first.id, "rejected")
+    assert (await limited.create(2, [item()], "new-user")).user_id == 2
+    with pytest.raises(OrderCapacity):
+        await limited.create(1, [item()], "other")
+
+
+async def test_corrupted_order_id_fails_closed(redis, service):
+    from shop.orders import OrderUnavailable
+
+    order = await service.create(7, [item()], "test")
+    corrupted = order.model_copy(update={"id": str(uuid4())})
+    await redis.set(service._order_key(order.id), corrupted.model_dump_json())
+    for operation in (service.get(7, order.id), service.list(7),
+                      service.create(7, [item()], "test"),
+                      service.transition(99, order.id, "confirmed")):
+        with pytest.raises(OrderUnavailable):
+            await operation

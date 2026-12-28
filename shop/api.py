@@ -4,17 +4,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from redis.asyncio import Redis
-from redis.exceptions import RedisError
+from redis.exceptions import OutOfMemoryError, RedisError
 
-from .auth import InitDataError, verify_init_data
+from .admission import APIAdmission
 from .catalog import MockProductRepository, Product
 from .config import Settings
 from .orders import (
+    OrderCapacity,
     OrderConflict,
     OrderItem,
     OrderItemRequest,
@@ -62,14 +64,37 @@ def create_app(settings: Settings | None = None, *, redis: Redis | None = None) 
     config = settings or Settings.from_env()
     client = redis if redis is not None else Redis.from_url(config.redis_url, decode_responses=True,
                                                            socket_timeout=5,
-                                                           socket_connect_timeout=5)
+                                                           socket_connect_timeout=5,
+                                                           max_connections=32)
     products = MockProductRepository()
-    orders = OrderService(client, products, ManualPaymentProvider())
+    orders = OrderService(client, products, ManualPaymentProvider(),
+                          max_orders_per_user=config.max_orders_per_user,
+                          max_pending_orders=config.max_pending_orders)
+
+    async def storage_readable():
+        if not await client.ping():
+            raise OrderUnavailable("Order storage is not readable")
+        # GET checks the read ACL as well as credentials/connectivity.
+        await client.get("telegram-shop:v1:health")
+
+    async def storage_ready():
+        # A PING-only health check cannot detect maxmemory/noeviction or denied
+        # writes. A fixed ephemeral key does not grow the order keyspace.
+        await storage_readable()
+        if not await client.set(
+            "telegram-shop:v1:health", "ok", ex=30
+        ):
+            raise OrderUnavailable("Order storage is not writable")
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         try:
-            await client.ping()
+            try:
+                await storage_ready()
+            except OutOfMemoryError:
+                # A full noeviction instance still serves existing orders.
+                # Do not suppress auth/ACL, connection, or other startup failures.
+                await storage_readable()
             yield
         finally:
             if redis is None:
@@ -78,27 +103,25 @@ def create_app(settings: Settings | None = None, *, redis: Redis | None = None) 
     app = FastAPI(title="Telegram shop demo", lifespan=lifespan, docs_url=None,
                   redoc_url=None, openapi_url=None)
 
-    async def user_id(init_data: Annotated[str | None, Header(alias="X-Telegram-Init-Data")] = None):
-        try:
-            return verify_init_data(init_data or "", config.bot_token, config.auth_ttl_seconds)
-        except InitDataError:
-            raise HTTPException(401, "Откройте магазин из Telegram повторно") from None
+    app.add_middleware(APIAdmission, config=config)
+
+    async def user_id(request: Request):
+        uid = getattr(request.state, "telegram_user_id", None)
+        if type(uid) is not int:
+            raise HTTPException(401, "Откройте магазин из Telegram повторно")
+        return uid
 
     async def admin_id(uid: Annotated[int, Depends(user_id)]):
         if uid not in config.admin_ids:
             raise HTTPException(403, "Требуются права администратора")
         return uid
 
-    @app.middleware("http")
-    async def security_headers(request: Request, call_next):
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        if request.url.path.startswith("/api/"):
-            response.headers["Cache-Control"] = "no-store"
-        return response
+    @app.exception_handler(RequestValidationError)
+    async def invalid_payload(_: Request, __: RequestValidationError):
+        # Never reflect malformed client input (including unexpected secrets).
+        return JSONResponse(status_code=422, content={"detail": "Некорректные данные запроса"})
 
-    for error, status in [(OrderNotFound, 404), (OrderConflict, 409),
+    for error, status in [(OrderNotFound, 404), (OrderConflict, 409), (OrderCapacity, 429),
                           (OrderValidationError, 400), (OrderUnavailable, 503),
                           (RedisError, 503)]:
         async def handler(_: Request, exc: Exception, code: int = status):
@@ -108,7 +131,7 @@ def create_app(settings: Settings | None = None, *, redis: Redis | None = None) 
 
     @app.get("/healthz")
     async def health():
-        await client.ping()
+        await storage_ready()
         return {"status": "ok", "payment_mode": "manual_demo"}
 
     @app.get("/api/products", response_model=CatalogResponse)

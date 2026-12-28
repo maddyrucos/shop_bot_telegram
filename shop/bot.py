@@ -18,9 +18,14 @@ from .payments import ManualPaymentProvider
 def build_router(settings: Settings, orders: OrderService) -> Router:
     router = Router()
     router.message.filter(F.chat.type == ChatType.PRIVATE)
+    # Closed pilot: unknown accounts cannot trigger outgoing Telegram replies.
+    router.message.filter(lambda message: message.from_user is not None
+                          and settings.allows(message.from_user.id))
 
     @router.message(CommandStart())
     async def start(message: Message):
+        if not message.from_user or not settings.allows(message.from_user.id):
+            return
         keyboard = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="Открыть магазин", web_app=WebAppInfo(url=settings.webapp_url))
         ]])
@@ -83,15 +88,17 @@ def build_router(settings: Settings, orders: OrderService) -> Router:
 async def run():
     settings = Settings.from_env()
     redis = Redis.from_url(settings.redis_url, decode_responses=True, socket_timeout=5,
-                           socket_connect_timeout=5)
+                           socket_connect_timeout=5, max_connections=32)
     try:
         await redis.ping()
         bot = Bot(settings.bot_token)
         dispatcher = Dispatcher()
         dispatcher.include_router(build_router(settings, OrderService(
-            redis, MockProductRepository(), ManualPaymentProvider())))
+            redis, MockProductRepository(), ManualPaymentProvider(),
+            max_orders_per_user=settings.max_orders_per_user,
+            max_pending_orders=settings.max_pending_orders)))
         async with bot.session:
-            await dispatcher.start_polling(bot, close_bot_session=False)
+            await dispatcher.start_polling(bot, close_bot_session=False, tasks_concurrency_limit=16)
     finally:
         await redis.aclose()
 

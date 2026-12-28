@@ -1,0 +1,50 @@
+# Install in the http context (e.g. /etc/nginx/conf.d/shop.conf).
+# Replace BOTH FQDN occurrences, certificate paths and host port. Test with
+# nginx -t before reload. Use real client IP; never trust arbitrary XFF.
+limit_req_zone $binary_remote_addr zone=shop_api:10m rate=5r/s;
+limit_conn_zone $binary_remote_addr zone=shop_connections:10m;
+
+server {
+    listen 80;
+    server_name shop.example.com;
+    return 308 https://shop.example.com$request_uri;
+}
+server {
+    listen 443 ssl;
+    server_name shop.example.com;
+    ssl_certificate /etc/letsencrypt/live/shop.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/shop.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    access_log off;
+    client_header_timeout 10s;
+    client_body_timeout 10s;
+    client_max_body_size 16k;
+    large_client_header_buffers 4 24k;
+    limit_conn shop_connections 12;
+    limit_conn_status 429;
+    limit_req_status 429;
+
+    # Health is local monitoring only; no development preview.
+    location = /healthz { return 404; }
+    location ^~ /dev-preview { return 404; }
+
+    location /api/ {
+        limit_req zone=shop_api burst=12 nodelay;
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_connect_timeout 3s;
+        proxy_send_timeout 15s;
+        proxy_read_timeout 20s;
+    }
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 20s;
+    }
+}
